@@ -1,52 +1,117 @@
+//	PNG Data Vehicle, ZIP/JAR Edition (PDVZIP)
+//	Created by Nicholas Cleasby (@CleasbyCode) 6/08/2022
+
 #pragma once
 
-#ifdef __unix__
-    #include <sys/stat.h> // Required for chmod
+// ---------------------------------------------------------------------------
+// Toolchain floor. pdvzip is distributed as source and built by each user, so
+// fail early with a clear message rather than a wall of template errors when
+// the compiler is too old.
+// ---------------------------------------------------------------------------
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ < 14
+#  error "pdvzip requires GCC >= 14 (C++23 support). Please upgrade your compiler."
+#elif defined(__clang__) && __clang_major__ < 18
+#  error "pdvzip requires Clang >= 18 with libstdc++ 14+. Please upgrade your compiler."
 #endif
 
-#include <vector>
-#include <iterator>
-#include <filesystem>
-#include <random>
-#include <cstdint>
-#include <algorithm>
-#include <iostream>
-#include <string>
-#include <unordered_map>
-#include <regex>
-#include <fstream>
+#include "binary_utils.h"
+#include "byte_buffer.h"
+#include "cli.h"
+#include "text_utils.h"
+#include "version.h"
+#include "zip_format.h"
 
-// https://github.com/lvandeve/lodepng 
-#include "lodepng/lodepng.h"
-#include "lodepng/lodepng.cpp"
-// (Copyright (c) 2005-2024 Lode Vandevenne)
+#include <array>
+#include <initializer_list>
 
-#include "resizeImage.cpp"
-#include "getByteValue.cpp"
-#include "searchFunc.cpp"
-#include "crc32.cpp"
-#include "eraseChunks.cpp"
-#include "extractionScripts.cpp"
-#include "valueUpdater.cpp"
-#include "adjustZip.cpp"
-#include "writeFile.cpp"
-#include "pdvzip.cpp"
-#include "information.cpp"
+constexpr Byte
+	INDEXED_PLTE    = 3,
+	TRUECOLOR_RGB   = 2,
+	TRUECOLOR_RGBA  = 6;
 
-template <uint8_t N>
-uint32_t searchFunc(std::vector<uint8_t>&, uint32_t, const uint8_t, const uint8_t (&)[N]);
+constexpr std::size_t
+	CHUNK_FIELDS_COMBINED_LENGTH = 12,
+	MAX_SCRIPT_SIZE              = 2500;  // iCCP data; X-Twitter keeps an iCCP chunk only up to 10 KB
 
-uint32_t
-	crcUpdate(uint8_t*, uint32_t),
-	getByteValue(const std::vector<uint8_t>&, const uint32_t, const uint8_t BYTE_LENGTH, bool isBigEndian);
+// file_io.cpp
+// An archive file already opened and validated via fstat on its descriptor,
+// deferring allocation and reading until the cover image has been optimized.
+class OpenedArchiveFile {
+public:
+	static OpenedArchiveFile open(const std::string& path);
 
-bool writeFile(std::vector<uint8_t>&, const uint32_t, bool);
+	~OpenedArchiveFile();
+	OpenedArchiveFile(const OpenedArchiveFile&) = delete;
+	OpenedArchiveFile& operator=(const OpenedArchiveFile&) = delete;
+	OpenedArchiveFile(OpenedArchiveFile&&) = delete;
+	OpenedArchiveFile& operator=(OpenedArchiveFile&&) = delete;
 
-void 
-	valueUpdater(std::vector<uint8_t>&, uint32_t, const uint32_t, uint8_t),
-	resizeImage(std::vector<uint8_t>&),
-	eraseChunks(std::vector<uint8_t>&),
-	adjustZipOffsets(std::vector<uint8_t>&, const uint32_t, const uint32_t),
-	displayInfo();
+	[[nodiscard]] std::size_t fileSize() const noexcept { return file_size_; }
+	[[nodiscard]] ByteBuffer readWrapped() &&;
 
-int pdvZip(const std::string&, const std::string&, bool);
+private:
+	OpenedArchiveFile(int fd, std::string path, std::size_t file_size) noexcept;
+
+	int fd_{-1};
+	std::string path_{};
+	std::size_t file_size_{0};
+};
+
+[[nodiscard]] bool hasFileExtension(std::string_view path, std::initializer_list<std::string_view> exts);
+[[nodiscard]] vBytes readCoverImage(const std::string& path);
+// Writes the parts back to back into one new output file.
+void writePolyglotFile(std::span<const std::span<const Byte>> parts, bool is_zip_file);
+
+// image_processing.cpp
+struct CoverWarnings {
+	bool animation = false;
+	bool orientation = false;
+};
+// Returns how many bytes after the cover's IEND chunk were removed.
+std::size_t optimizeImage(vBytes& image_file_vec, CoverWarnings* warnings = nullptr);
+[[nodiscard]] std::string trailingDataNote(std::size_t removed_bytes);
+
+// archive_analysis.cpp
+// A large stored ZIP payload whose CRC-32 has already been verified against its
+// archive bytes, allowing polyglot assembly to splice its CRC via crc32_combine
+// instead of re-reading up to 2 GiB from memory.
+struct VerifiedStoredSpan {
+	std::size_t begin;
+	std::size_t length;
+	std::uint32_t crc32;
+};
+
+struct ArchiveMetadata {
+	FileType file_type;
+	std::string first_filename;
+	std::vector<VerifiedStoredSpan> verified_stored_spans;
+};
+
+// Fully validates referenced ZIP entries and returns classification metadata.
+// The sum of folded entry-name byte lengths, excluding trailing directory slashes, is
+// limited to 1 MiB to bound path-validation memory and processing work.
+ArchiveMetadata analyzeArchive(std::span<const Byte> archive_data, bool is_zip_file);
+
+// script_builder.cpp
+vBytes buildExtractionScript(
+	FileType file_type,
+	const std::string& first_filename,
+	const UserArguments& user_args);
+
+// polyglot_assembly.cpp
+// The script and archive stay in their own buffers so the output never shifts
+// the cover image or makes a second archive-sized copy; parts() lists the file
+// contents in write order.
+struct PolyglotImage {
+	vBytes image;              // optimized PNG (signature + IHDR .. IEND)
+	vBytes script_chunk;       // iCCP script chunk, placed after IHDR (offset 0x21)
+	ByteBuffer archive_chunk;  // final IDAT chunk, placed just before IEND
+
+	[[nodiscard]] std::array<std::span<const Byte>, 5> parts() const;
+};
+
+[[nodiscard]] PolyglotImage embedChunks(
+	vBytes image_vec,
+	vBytes script_vec,
+	ByteBuffer archive_vec,
+	std::span<const VerifiedStoredSpan> verified_stored = {});
